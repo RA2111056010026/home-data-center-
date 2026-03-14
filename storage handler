@@ -1,0 +1,1104 @@
+import sqlite3
+import secrets
+import shutil
+import math
+import os
+import getpass
+import hashlib
+
+
+# =============================================================================
+# CONNECTION
+# =============================================================================
+
+def get_db_connection():
+    """Centralized database connection with strict timeouts and enforced foreign keys."""
+    conn = sqlite3.connect('vault.db', timeout=10)
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+# =============================================================================
+# SCHEMA
+# =============================================================================
+
+def setup_database():
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    schema = """
+    CREATE TABLE IF NOT EXISTS users (
+        user_id TEXT PRIMARY KEY, 
+        username TEXT UNIQUE NOT NULL,
+        email TEXT UNIQUE NOT NULL, 
+        auth_hash TEXT NOT NULL, 
+        container_key_salt TEXT NOT NULL,
+        admin_key_salt TEXT DEFAULT NULL,
+        remaining_bytes BIGINT DEFAULT 0,
+        containers_allotted INTEGER DEFAULT 0,
+        is_admin BOOLEAN DEFAULT 0,
+        encryption_enabled BOOLEAN DEFAULT 0,
+        key_derivation_func TEXT DEFAULT 'none'
+    );
+
+    CREATE TABLE IF NOT EXISTS encryption_failsafes (
+        user_id TEXT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+        encrypted_master_key TEXT NOT NULL,
+        key_check_hash TEXT NOT NULL,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS containers (
+        container_id TEXT PRIMARY KEY,
+        user_id TEXT REFERENCES users(user_id), 
+        volume_path TEXT NOT NULL, 
+        size_bytes BIGINT DEFAULT 68719476736,
+        type TEXT DEFAULT 'PERSONAL' CHECK(type IN ('PERSONAL', 'SHARED')),
+        is_active BOOLEAN DEFAULT 1,
+        encryption_scheme TEXT DEFAULT 'none'
+    );
+
+    CREATE TABLE IF NOT EXISTS files (
+        file_id TEXT PRIMARY KEY,
+        file_group_id TEXT NOT NULL,
+        part_no INTEGER NOT NULL,
+        user_id TEXT REFERENCES users(user_id),
+        container_id TEXT REFERENCES containers(container_id),
+        physical_blob_name TEXT UNIQUE NOT NULL,
+        original_name TEXT NOT NULL,
+        part_size_bytes BIGINT NOT NULL,
+        mime_type TEXT,
+        uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        is_encrypted BOOLEAN DEFAULT 0,
+        iv TEXT,
+        encrypted_dek_user TEXT DEFAULT NULL, 
+        encrypted_dek_admin TEXT DEFAULT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS shared_files (
+        shared_file_id TEXT PRIMARY KEY,
+        container_id TEXT REFERENCES containers(container_id),
+        physical_blob_name TEXT NOT NULL,
+        original_name TEXT NOT NULL,
+        mime_type TEXT,
+        size_bytes BIGINT NOT NULL,
+        reference_count INTEGER DEFAULT 1,
+        is_encrypted BOOLEAN DEFAULT 0,
+        iv TEXT,
+        shared_key_hint TEXT,
+        encrypted_dek_admin TEXT DEFAULT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS shared_file_deks (
+        dek_id TEXT PRIMARY KEY,
+        shared_file_id TEXT REFERENCES shared_files(shared_file_id) ON DELETE CASCADE,
+        user_id TEXT REFERENCES users(user_id) ON DELETE CASCADE,
+        encrypted_dek TEXT DEFAULT NULL,
+        UNIQUE(shared_file_id, user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS share_access (
+        access_id TEXT PRIMARY KEY,
+        shared_file_id TEXT REFERENCES shared_files(shared_file_id) ON DELETE CASCADE,
+        user_id TEXT REFERENCES users(user_id) ON DELETE CASCADE,
+        UNIQUE(shared_file_id, user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS upload_sessions (
+        session_id TEXT PRIMARY KEY,
+        file_group_id TEXT NOT NULL,
+        part_no INTEGER NOT NULL,
+        user_id TEXT REFERENCES users(user_id),
+        container_id TEXT REFERENCES containers(container_id),
+        physical_blob_name TEXT NOT NULL,
+        original_name TEXT NOT NULL,
+        mime_type TEXT,
+        expected_size BIGINT NOT NULL,
+        bytes_received BIGINT DEFAULT 0,
+        status TEXT CHECK(status IN ('PENDING', 'UPLOADING', 'COMPLETED', 'FAILED'))
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+        session_token TEXT PRIMARY KEY,
+        user_id TEXT REFERENCES users(user_id) ON DELETE CASCADE,
+        device_name TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        expires_at TIMESTAMP,
+        is_active BOOLEAN DEFAULT 1
+    );
+    """
+
+    cursor.executescript(schema)
+    conn.commit()
+    conn.close()
+    print("Vault Database initialized successfully!")
+
+if __name__ == "__main__":
+    setup_database()
+
+
+# =============================================================================
+# DISK MANAGEMENT
+# =============================================================================
+
+def bifurcate_disk(disk_path="/mnt/ssd"):
+    CONTAINER_SIZE = 68719476736
+    SAFE_MARGIN = 0.95
+
+    total_bytes, used_bytes, free_bytes = shutil.disk_usage(disk_path)
+    usable_bytes = total_bytes * SAFE_MARGIN
+    max_containers = math.floor(usable_bytes / CONTAINER_SIZE)
+
+    print(f"Disk Total: {total_bytes / (1024**3):.2f} GB")
+    print(f"Allocating {max_containers} containers (64GB each).")
+
+    return max_containers
+
+
+def migrate_storage_disk(old_base_path, new_base_path):
+    if not os.path.exists(old_base_path):
+        return {"status": "FAILED", "message": f"Source path {old_base_path} not found."}
+    if not os.path.exists(new_base_path):
+        return {"status": "FAILED", "message": f"Destination path {new_base_path} not found."}
+
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+    except sqlite3.Error as e:
+        return {"status": "FAILED", "message": f"DB Error: {str(e)}"}
+
+    try:
+        cursor.execute(
+            "SELECT container_id, volume_path FROM containers WHERE volume_path LIKE ?",
+            (f"{old_base_path}%",)
+        )
+        containers_to_move = cursor.fetchall()
+
+        if not containers_to_move:
+            return {"status": "SUCCESS", "message": "No containers to move."}
+
+        total_bytes_to_move = 0
+        for _, old_path in containers_to_move:
+            if os.path.exists(old_path):
+                total_bytes_to_move += sum(
+                    os.path.getsize(os.path.join(d, f))
+                    for d, _, fs in os.walk(old_path) for f in fs
+                )
+
+        if total_bytes_to_move > shutil.disk_usage(new_base_path).free:
+            return {"status": "FAILED", "message": "Insufficient space on new SSD."}
+
+        migration_log = []
+        for container_id, old_path in containers_to_move:
+            if not os.path.exists(old_path):
+                migration_log.append(f"SKIPPED {container_id}: Source {old_path} not found.")
+                continue
+
+            folder_name = os.path.basename(os.path.normpath(old_path))
+            new_path = os.path.join(new_base_path, folder_name)
+
+            try:
+                if not os.path.exists(new_path):
+                    shutil.copytree(old_path, new_path)
+
+                cursor.execute(
+                    "UPDATE containers SET volume_path = ? WHERE container_id = ?",
+                    (new_path, container_id)
+                )
+                migration_log.append(f"MOVED {container_id}")
+            except (OSError, shutil.Error) as e:
+                if os.path.exists(new_path):
+                    shutil.rmtree(new_path, ignore_errors=True)
+                conn.rollback()
+                return {"status": "FAILED", "log": migration_log}
+
+        conn.commit()
+        return {"status": "SUCCESS", "log": migration_log}
+    finally:
+        if conn: conn.close()
+
+
+# =============================================================================
+# USER MANAGEMENT
+# =============================================================================
+
+def get_available_container_count():
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT 
+            (SELECT COUNT(*) FROM containers WHERE type = 'PERSONAL') - 
+            (SELECT COALESCE(SUM(containers_allotted), 0) FROM users)
+    """)
+    available = cursor.fetchone()[0]
+    conn.close()
+    return available
+
+
+def register_user(username, email, password_hash):
+    CONTAINER_SIZE = 68719476736
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute("""
+            SELECT container_id FROM containers 
+            WHERE user_id IS NULL AND type = 'PERSONAL' 
+            LIMIT 4
+        """)
+        available_containers = cursor.fetchall()
+        assigned_count = len(available_containers)
+
+        if assigned_count == 0:
+            raise RuntimeError("No available personal containers.")
+
+        user_id = secrets.token_urlsafe(26)[:36]
+        total_bytes = assigned_count * CONTAINER_SIZE
+
+        cursor.execute("""
+            INSERT INTO users (user_id, username, email, auth_hash, container_key_salt, remaining_bytes, containers_allotted)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (user_id, username, email, password_hash, secrets.token_urlsafe(12)[:16], total_bytes, assigned_count))
+
+        for (cid,) in available_containers:
+            cursor.execute("UPDATE containers SET user_id = ? WHERE container_id = ?", (user_id, cid))
+
+        conn.commit()
+        return user_id
+    except Exception as e:
+        conn.rollback()
+        raise e
+    finally:
+        conn.close()
+
+
+def delete_user_and_free_containers(username):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute("SELECT user_id FROM users WHERE username = ?", (username,))
+        result = cursor.fetchone()
+        if not result:
+            return {"status": "FAILED", "message": "User not found."}
+        user_id = result[0]
+
+        # 0. Identify shared files before starting the write transaction
+        cursor.execute("SELECT shared_file_id FROM share_access WHERE user_id = ?", (user_id,))
+        shared_ids = [row[0] for row in cursor.fetchall()]
+    except Exception as e:
+        conn.close()
+        return {"status": "FAILED", "error": str(e)}
+
+    # Close the read connection to prevent locking during the loop
+    conn.close()
+
+    # Execute remove_shared_access for each (it handles its own connections and GC)
+    for shared_file_id in shared_ids:
+        remove_shared_access(user_id, shared_file_id)
+
+    # Re-open connection for the final atomic wipe
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        # 1. Physical SSD cleanup for personal containers
+        cursor.execute("SELECT volume_path FROM containers WHERE user_id = ?", (user_id,))
+        for (path,) in cursor.fetchall():
+            if path and os.path.exists(path):
+                for filename in os.listdir(path):
+                    file_path = os.path.join(path, filename)
+                    if os.path.isfile(file_path):
+                        os.remove(file_path)
+
+        # 2. Explicit metadata cleanup for non-cascading tables
+        cursor.execute("DELETE FROM upload_sessions WHERE user_id = ?", (user_id,))
+        cursor.execute("DELETE FROM files WHERE user_id = ?", (user_id,))
+
+        # 3. Free the assigned containers back to the pool
+        cursor.execute("UPDATE containers SET user_id = NULL WHERE user_id = ?", (user_id,))
+
+        # 4. Delete user (Triggers ON DELETE CASCADE for sessions, access, deks, and failsafes)
+        cursor.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
+
+        conn.commit()
+        return {"status": "SUCCESS"}
+    except Exception as e:
+        conn.rollback()
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+# =============================================================================
+# UPLOAD PIPELINE
+# =============================================================================
+
+def generate_upload_manifest(user_id, total_file_size):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT c.container_id, c.size_bytes - COALESCE(SUM(f.part_size_bytes), 0) AS free_space
+        FROM containers c LEFT JOIN files f ON c.container_id = f.container_id
+        WHERE c.user_id = ? GROUP BY c.container_id ORDER BY free_space DESC
+    """, (user_id,))
+    containers = cursor.fetchall()
+    conn.close()
+
+    manifest = []
+    remaining_to_store = total_file_size
+    current_offset = 0
+    file_group_id = secrets.token_urlsafe(16)
+
+    for container_id, free_space in containers:
+        if remaining_to_store <= 0: break
+        allocation = min(remaining_to_store, free_space)
+        if allocation > 0:
+            manifest.append({
+                "part_no": len(manifest) + 1, "container_id": container_id,
+                "part_size": allocation, "start_byte": current_offset,
+                "end_byte": current_offset + allocation - 1
+            })
+            remaining_to_store -= allocation
+            current_offset += allocation
+
+    if remaining_to_store > 0:
+        return {"status": "error", "message": "Insufficient space."}
+    return {"status": "success", "file_group_id": file_group_id, "manifest": manifest}
+
+
+def create_upload_session(user_id, file_group_id, part_no, container_id, original_name, mime_type, expected_size):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    session_id = secrets.token_urlsafe(16)
+    physical_blob_name = f"{secrets.token_hex(8)}_p{part_no}.blob"
+
+    try:
+        cursor.execute("""
+            INSERT INTO upload_sessions (
+                session_id, file_group_id, part_no, user_id, container_id, 
+                physical_blob_name, original_name, mime_type, expected_size, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')
+        """, (session_id, file_group_id, part_no, user_id, container_id, physical_blob_name, original_name, mime_type, expected_size))
+
+        conn.commit()
+        return session_id, physical_blob_name
+    except sqlite3.Error as e:
+        conn.rollback()
+        raise e
+    finally:
+        conn.close()
+
+
+def initialize_multipart_upload(user_id, original_name, mime_type, total_size):
+    plan = generate_upload_manifest(user_id, total_size)
+    if plan["status"] == "error": return plan
+
+    active_sessions = []
+    for part in plan["manifest"]:
+        sid, blob_name = create_upload_session(
+            user_id, plan["file_group_id"], part["part_no"], part["container_id"],
+            original_name, mime_type, part["part_size"]
+        )
+        part["session_id"] = sid
+        part["physical_blob_name"] = blob_name
+        active_sessions.append(part)
+    return {"status": "success", "file_group_id": plan["file_group_id"], "upload_plan": active_sessions}
+
+
+def verify_active_session(session_id, requesting_user_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT user_id, container_id, physical_blob_name, status, expected_size, bytes_received 
+        FROM upload_sessions WHERE session_id = ?
+    """, (session_id,))
+    row = cursor.fetchone()
+    conn.close()
+
+    if not row: return {"status": "FAILED", "message": "Invalid session."}
+    if row[0] != requesting_user_id: return {"status": "FAILED", "message": "Unauthorized."}
+    if row[3] in ('COMPLETED', 'FAILED'): return {"status": "FAILED", "message": f"Session is {row[3]}."}
+
+    return {"status": "SUCCESS", "container_id": row[1], "physical_blob_name": row[2], "remaining": row[4] - row[5]}
+
+
+def log_chunk_received(session_id, chunk_size_bytes):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute("""
+            UPDATE upload_sessions 
+            SET bytes_received = bytes_received + ?, status = 'UPLOADING' 
+            WHERE session_id = ?
+        """, (chunk_size_bytes, session_id))
+
+        cursor.execute("""
+            SELECT bytes_received, expected_size, user_id, container_id, 
+                   file_group_id, part_no, physical_blob_name, original_name, mime_type 
+            FROM upload_sessions 
+            WHERE session_id = ?
+        """, (session_id,))
+
+        row = cursor.fetchone()
+        if not row:
+            return {"status": "ERROR", "message": "Session not found."}
+
+        rec, exp, uid, cid, fgid, pno, phys_name, orig_name, mtype = row
+
+        if rec >= exp:
+            cursor.execute("UPDATE upload_sessions SET status = 'COMPLETED' WHERE session_id = ?", (session_id,))
+            cursor.execute("""
+                INSERT INTO files (
+                    file_id, file_group_id, part_no, user_id, container_id, 
+                    physical_blob_name, original_name, part_size_bytes, mime_type
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (secrets.token_urlsafe(16), fgid, pno, uid, cid, phys_name, orig_name, exp, mtype))
+
+            cursor.execute("UPDATE users SET remaining_bytes = remaining_bytes - ? WHERE user_id = ?", (exp, uid))
+
+            conn.commit()
+            return {"status": "COMPLETED", "user_id": uid, "container_id": cid, "physical_blob_name": phys_name}
+
+        conn.commit()
+
+        progress_ratio = rec / exp if exp > 0 else 0
+        return {"status": "UPLOADING", "progress": progress_ratio}
+
+    except sqlite3.Error as e:
+        conn.rollback()
+        return {"status": "ERROR", "message": str(e)}
+    finally:
+        conn.close()
+
+
+# =============================================================================
+# DISK I/O
+# =============================================================================
+
+def get_container_path(container_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT volume_path FROM containers WHERE container_id = ?", (container_id,))
+    result = cursor.fetchone()
+    conn.close()
+    return result[0] if result else None
+
+
+def write_chunk_to_disk(container_id, physical_blob_name, chunk_bytes):
+    container_path = get_container_path(container_id)
+    if not container_path: return {"status": "FAILED", "message": "Container not found."}
+
+    base_mount_path = os.path.dirname(container_path)
+    if not os.path.exists(base_mount_path): return {"status": "FAILED", "message": "Storage offline."}
+
+    os.makedirs(container_path, exist_ok=True)
+    file_path = os.path.join(container_path, physical_blob_name)
+
+    try:
+        with open(file_path, "ab") as f: f.write(chunk_bytes)
+        return {"status": "SUCCESS", "bytes_written": len(chunk_bytes)}
+    except OSError as e:
+        return {"status": "FAILED", "message": str(e)}
+
+
+def process_incoming_chunk(session_id, container_id, physical_blob_name, chunk_bytes):
+    write_result = write_chunk_to_disk(container_id, physical_blob_name, chunk_bytes)
+    if write_result["status"] == "FAILED": return write_result
+    return log_chunk_received(session_id, write_result["bytes_written"])
+
+
+def read_chunk_from_disk(container_id, physical_blob_name, offset, chunk_size):
+    container_path = get_container_path(container_id)
+    if not container_path: raise FileNotFoundError("Container missing.")
+
+    file_path = os.path.join(container_path, physical_blob_name)
+    if not os.path.exists(file_path): raise FileNotFoundError("Blob missing.")
+
+    try:
+        with open(file_path, "rb") as f:
+            f.seek(offset)
+            return f.read(chunk_size)
+    except OSError as e: raise IOError(str(e))
+
+
+def delete_file_and_refund_quota(user_id, file_group_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT c.volume_path, f.physical_blob_name, f.part_size_bytes 
+            FROM files f JOIN containers c ON f.container_id = c.container_id
+            WHERE f.file_group_id = ? AND f.user_id = ?
+        """, (file_group_id, user_id))
+
+        parts = cursor.fetchall()
+        if not parts: return {"status": "ERROR", "message": "File not found."}
+
+        total_refund = 0
+        for volume_path, blob_name, size in parts:
+            full_path = os.path.join(volume_path, blob_name)
+            if os.path.exists(full_path):
+                os.remove(full_path)
+                total_refund += size
+
+        cursor.execute("DELETE FROM files WHERE file_group_id = ?", (file_group_id,))
+        cursor.execute("UPDATE users SET remaining_bytes = remaining_bytes + ? WHERE user_id = ?", (total_refund, user_id))
+        conn.commit()
+        return {"status": "SUCCESS", "freed_bytes": total_refund}
+    except Exception as e:
+        conn.rollback()
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+def register_uploaded_file(user_id, container_id, original_path, size_bytes, mime_type, file_group_id, part_no):
+    """Directly registers a file bypassing the multi-part session flow."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    physical_name = f"{secrets.token_hex(8)}_p{part_no}.blob"
+    file_id = secrets.token_urlsafe(16)
+
+    try:
+        cursor.execute("""
+            INSERT INTO files (
+                file_id, file_group_id, part_no, user_id, container_id,
+                physical_blob_name, original_name, part_size_bytes, mime_type
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (file_id, file_group_id, part_no, user_id, container_id,
+              physical_name, original_path, size_bytes, mime_type))
+
+        cursor.execute("""
+            UPDATE users
+            SET remaining_bytes = remaining_bytes - ?
+            WHERE user_id = ?
+        """, (size_bytes, user_id))
+
+        conn.commit()
+        return {"status": "SUCCESS", "file_id": file_id, "physical_blob_name": physical_name}
+    except sqlite3.Error as e:
+        conn.rollback()
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+# =============================================================================
+# DOWNLOAD & BLOB UTILITIES
+# =============================================================================
+
+def get_download_manifest(user_id, file_group_id):
+    """Authenticates the user and returns the blueprint to reconstruct a file."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        SELECT part_no, container_id, physical_blob_name, part_size_bytes, mime_type, original_name
+        FROM files 
+        WHERE file_group_id = ? AND user_id = ?
+        ORDER BY part_no ASC
+    """, (file_group_id, user_id))
+
+    parts = cursor.fetchall()
+    conn.close()
+
+    if not parts:
+        return {"status": "FAILED", "message": "File not found or unauthorized."}
+
+    manifest = []
+    for part in parts:
+        manifest.append({
+            "part_no": part[0],
+            "container_id": part[1],
+            "physical_blob_name": part[2],
+            "part_size": part[3]
+        })
+
+    return {
+        "status": "SUCCESS",
+        "file_group_id": file_group_id,
+        "original_name": parts[0][5],
+        "mime_type": parts[0][4],
+        "total_parts": len(manifest),
+        "manifest": manifest
+    }
+
+
+def delete_blob_from_disk(container_id, physical_blob_name):
+    """Physically deletes a single raw blob from the SSD (Utility function)."""
+    container_path = get_container_path(container_id)
+
+    if not container_path:
+        return {"status": "FAILED", "message": "Container ID not found."}
+
+    file_path = os.path.join(container_path, physical_blob_name)
+
+    if os.path.exists(file_path):
+        try:
+            os.remove(file_path)
+            return {"status": "SUCCESS", "message": "Physical file deleted."}
+        except OSError as e:
+            return {"status": "FAILED", "message": f"Disk Delete Error: {str(e)}"}
+
+    return {"status": "SUCCESS", "message": "File already missing from disk."}
+
+
+# =============================================================================
+# SHARED FILE PIPELINE
+# =============================================================================
+
+def create_shared_container(disk_path="/mnt/ssd", size_gb=32):
+    """Allocates a dedicated container specifically for shared files."""
+    if not os.path.exists(disk_path):
+        return {"status": "FAILED", "message": f"Disk path {disk_path} unreachable. Is the SSD mounted?"}
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    container_id = f"SHARE_{secrets.token_hex(4)}"
+    volume_path = os.path.join(disk_path, container_id)
+    size_bytes = size_gb * 1024**3
+
+    dir_created_by_us = False
+
+    try:
+        if not os.path.exists(volume_path):
+            os.makedirs(volume_path)
+            dir_created_by_us = True
+
+        cursor.execute("""
+            INSERT INTO containers (container_id, user_id, volume_path, size_bytes, type)
+            VALUES (?, NULL, ?, ?, 'SHARED')
+        """, (container_id, volume_path, size_bytes))
+
+        conn.commit()
+        return {"status": "SUCCESS", "container_id": container_id}
+
+    except Exception as e:
+        conn.rollback()
+
+        if dir_created_by_us and os.path.exists(volume_path):
+            try:
+                os.rmdir(volume_path)
+            except OSError:
+                pass
+
+        return {"status": "FAILED", "error": str(e)}
+
+    finally:
+        conn.close()
+
+
+def remove_shared_access(user_id, shared_file_id):
+    """
+    Removes a user's access to a shared file.
+    Triggers safe physical Garbage Collection if the true reference count hits zero.
+    """
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute("DELETE FROM share_access WHERE shared_file_id = ? AND user_id = ?", (shared_file_id, user_id))
+
+        if cursor.rowcount == 0:
+            return {"status": "FAILED", "message": "Access record not found."}
+
+        cursor.execute("SELECT COUNT(*) FROM share_access WHERE shared_file_id = ?", (shared_file_id,))
+        actual_count = cursor.fetchone()[0]
+
+        cursor.execute("UPDATE shared_files SET reference_count = ? WHERE shared_file_id = ?", (actual_count, shared_file_id))
+
+        if actual_count == 0:
+            cursor.execute("SELECT container_id, physical_blob_name FROM shared_files WHERE shared_file_id = ?", (shared_file_id,))
+            file_data = cursor.fetchone()
+
+            if file_data:
+                container_id, blob_name = file_data
+                del_result = delete_blob_from_disk(container_id, blob_name)
+
+                if del_result["status"] != "SUCCESS":
+                    conn.rollback()
+                    return {"status": "FAILED", "message": f"Physical deletion failed: {del_result.get('message')}"}
+
+                cursor.execute("DELETE FROM shared_files WHERE shared_file_id = ?", (shared_file_id,))
+
+        conn.commit()
+        return {"status": "SUCCESS", "message": "Access removed."}
+
+    except Exception as e:
+        conn.rollback()
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+def share_file(owner_user_id, file_group_id, target_user_ids):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    new_shared_blob_path = None
+
+    try:
+        cursor.execute("""
+            SELECT c.volume_path, f.physical_blob_name, f.part_size_bytes, f.original_name, f.mime_type
+            FROM files f
+            JOIN containers c ON f.container_id = c.container_id
+            WHERE f.file_group_id = ? AND f.user_id = ?
+            ORDER BY f.part_no ASC
+        """, (file_group_id, owner_user_id))
+
+        parts = cursor.fetchall()
+        if not parts:
+            return {"status": "FAILED", "message": "File not found or unauthorized."}
+
+        total_size = sum(part[2] for part in parts)
+        original_name = parts[0][3]
+        mime_type = parts[0][4]
+
+        cursor.execute("""
+            SELECT c.container_id, c.volume_path, 
+                   c.size_bytes - COALESCE(SUM(sf.size_bytes), 0) AS free_space
+            FROM containers c
+            LEFT JOIN shared_files sf ON c.container_id = sf.container_id
+            WHERE c.type = 'SHARED'
+            GROUP BY c.container_id
+            HAVING free_space >= ?
+            ORDER BY free_space DESC
+            LIMIT 1
+        """, (total_size,))
+
+        shared_container = cursor.fetchone()
+        if not shared_container:
+            return {"status": "FAILED", "message": "Insufficient space in shared containers."}
+
+        shared_container_id, shared_volume_path, _ = shared_container
+
+        shared_file_id = f"SHARE_{secrets.token_hex(12)}"
+        new_blob_name = f"{shared_file_id}.blob"
+        new_shared_blob_path = os.path.join(shared_volume_path, new_blob_name)
+
+        with open(new_shared_blob_path, 'wb') as outfile:
+            for volume_path, blob_name, _, _, _ in parts:
+                part_path = os.path.join(volume_path, blob_name)
+                with open(part_path, 'rb') as infile:
+                    shutil.copyfileobj(infile, outfile)
+
+        # Deduplicate targets first, then calculate references
+        clean_target_ids = list(dict.fromkeys(uid for uid in target_user_ids if uid != owner_user_id))
+        total_references = 1 + len(clean_target_ids)
+
+        cursor.execute("""
+            INSERT INTO shared_files (shared_file_id, container_id, physical_blob_name, original_name, mime_type, size_bytes, reference_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (shared_file_id, shared_container_id, new_blob_name, original_name, mime_type, total_size, total_references))
+
+        access_records = [(secrets.token_hex(8), shared_file_id, owner_user_id)]
+        for target_id in clean_target_ids:
+            access_records.append((secrets.token_hex(8), shared_file_id, target_id))
+
+        cursor.executemany("""
+            INSERT INTO share_access (access_id, shared_file_id, user_id)
+            VALUES (?, ?, ?)
+        """, access_records)
+
+        conn.commit()
+        return {"status": "SUCCESS", "shared_file_id": shared_file_id}
+
+    except Exception as e:
+        conn.rollback()
+        if new_shared_blob_path and os.path.exists(new_shared_blob_path):
+            try:
+                os.remove(new_shared_blob_path)
+            except OSError:
+                pass
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+def get_shared_download_manifest(requesting_user_id, shared_file_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute("""
+            SELECT sf.container_id, sf.physical_blob_name, sf.size_bytes, sf.original_name, sf.mime_type
+            FROM shared_files sf
+            JOIN share_access sa ON sf.shared_file_id = sa.shared_file_id
+            WHERE sa.shared_file_id = ? AND sa.user_id = ?
+        """, (shared_file_id, requesting_user_id))
+
+        file_data = cursor.fetchone()
+
+        if not file_data:
+            return {"status": "FAILED", "message": "Access denied or file does not exist."}
+
+        container_id, blob_name, size, original_name, mime_type = file_data
+
+        return {
+            "status": "SUCCESS",
+            "shared_file_id": shared_file_id,
+            "original_name": original_name,
+            "mime_type": mime_type,
+            "total_size": size,
+            "manifest": [{
+                "part_no": 1,
+                "container_id": container_id,
+                "physical_blob_name": blob_name,
+                "part_size": size
+            }]
+        }
+    except Exception as e:
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+# =============================================================================
+# SESSION MANAGEMENT
+# =============================================================================
+
+def create_session(user_id, device_name, expires_days=30):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    session_token = secrets.token_urlsafe(32)
+    date_modifier = f"+{expires_days} days"
+
+    try:
+        cursor.execute("""
+            INSERT INTO sessions (session_token, user_id, device_name, expires_at, is_active)
+            VALUES (?, ?, ?, datetime('now', ?), 1)
+        """, (session_token, user_id, device_name, date_modifier))
+        conn.commit()
+        return {"status": "SUCCESS", "session_token": session_token}
+    except Exception as e:
+        conn.rollback()
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+def validate_session(session_token):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT user_id, device_name, is_active,
+                   CASE WHEN datetime('now') > expires_at THEN 1 ELSE 0 END AS is_expired
+            FROM sessions
+            WHERE session_token = ?
+        """, (session_token,))
+        row = cursor.fetchone()
+
+        if not row: return {"status": "FAILED", "message": "Invalid session token."}
+        user_id, device_name, is_active, is_expired = row
+
+        if not is_active: return {"status": "FAILED", "message": "Session logged out."}
+        if is_expired:
+            cursor.execute("UPDATE sessions SET is_active = 0 WHERE session_token = ?", (session_token,))
+            conn.commit()
+            return {"status": "FAILED", "message": "Session expired."}
+
+        cursor.execute("UPDATE sessions SET last_seen = datetime('now') WHERE session_token = ?", (session_token,))
+        conn.commit()
+        return {"status": "SUCCESS", "user_id": user_id, "device_name": device_name}
+    except Exception as e:
+        conn.rollback()
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+def invalidate_session(session_token):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("UPDATE sessions SET is_active = 0 WHERE session_token = ?", (session_token,))
+        if cursor.rowcount == 0:
+            return {"status": "FAILED", "message": "Session token not found."}
+        conn.commit()
+        return {"status": "SUCCESS", "message": "Session invalidated."}
+    except Exception as e:
+        conn.rollback()
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+def invalidate_all_sessions(user_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("UPDATE sessions SET is_active = 0 WHERE user_id = ?", (user_id,))
+        conn.commit()
+        return {"status": "SUCCESS", "sessions_closed": cursor.rowcount}
+    except Exception as e:
+        conn.rollback()
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+# =============================================================================
+# ADMIN CONTROLS
+# =============================================================================
+
+def set_user_admin_status(target_user_id, status: bool):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("UPDATE users SET is_admin = ? WHERE user_id = ?", (1 if status else 0, target_user_id))
+        conn.commit()
+        return {"status": "SUCCESS"}
+    except Exception as e:
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+def master_get_storage_stats(admin_user_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT is_admin FROM users WHERE user_id = ?", (admin_user_id,))
+        admin_check = cursor.fetchone()
+
+        if not admin_check or admin_check[0] == 0:
+            return {"status": "FAILED", "message": "Unauthorized. Admin access required."}
+
+        cursor.execute("""
+            SELECT username, 
+                   containers_allotted * 68719476736 AS total_capacity,
+                   (containers_allotted * 68719476736) - remaining_bytes AS used_bytes
+            FROM users
+        """)
+        stats = cursor.fetchall()
+        return {
+            "status": "SUCCESS",
+            "stats": [
+                {"username": r[0], "total_capacity": r[1], "used_bytes": r[2]} for r in stats
+            ]
+        }
+    except Exception as e:
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+def admin_get_any_manifest(admin_user_id, target_file_group_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT is_admin FROM users WHERE user_id = ?", (admin_user_id,))
+        admin_check = cursor.fetchone()
+
+        if not admin_check or admin_check[0] == 0:
+            return {"status": "FAILED", "message": "Unauthorized. Admin access required."}
+
+        cursor.execute("""
+            SELECT part_no, container_id, physical_blob_name, part_size_bytes, mime_type, original_name
+            FROM files WHERE file_group_id = ? ORDER BY part_no ASC
+        """, (target_file_group_id,))
+
+        parts = cursor.fetchall()
+        if not parts: return {"status": "FAILED", "message": "File not found."}
+
+        manifest = [{"part_no": p[0], "container_id": p[1], "physical_blob_name": p[2], "part_size": p[3]} for p in parts]
+        return {
+            "status": "SUCCESS", "file_group_id": target_file_group_id,
+            "original_name": parts[0][5], "mime_type": parts[0][4],
+            "total_parts": len(manifest), "manifest": manifest
+        }
+    except Exception as e:
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+# =============================================================================
+# ENCRYPTION FAILSAFE
+# =============================================================================
+
+def set_encryption_failsafe(user_id, encrypted_key, check_hash):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            INSERT INTO encryption_failsafes (user_id, encrypted_master_key, key_check_hash)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET 
+                encrypted_master_key=excluded.encrypted_master_key,
+                key_check_hash=excluded.key_check_hash,
+                updated_at=CURRENT_TIMESTAMP
+        """, (user_id, encrypted_key, check_hash))
+        conn.commit()
+        return {"status": "SUCCESS"}
+    except Exception as e:
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+def get_encryption_failsafe(user_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT encrypted_master_key, key_check_hash FROM encryption_failsafes WHERE user_id = ?", (user_id,))
+        result = cursor.fetchone()
+        if not result: return {"status": "FAILED", "message": "No failsafe found."}
+        return {"status": "SUCCESS", "encrypted_key": result[0], "check_hash": result[1]}
+    except Exception as e:
+        return {"status": "FAILED", "error": str(e)}
+    finally:
+        conn.close()
+
+
+# =============================================================================
+# MASTER PASSWORD  (teardown deferred to a future app update)
+# =============================================================================
+
+DB_MASTER_PASSWORD_FILE = os.path.join(os.getcwd(), ".vault_master_pw")
+
+
+def _hash_password(password):
+    """Hashes the password so we never store plaintext."""
+    return hashlib.sha256(password.encode('utf-8')).hexdigest()
+
+
+def set_master_password():
+    """Run once on first setup to establish the master password."""
+    if os.path.exists(DB_MASTER_PASSWORD_FILE):
+        print("Master password already set. Delete the hidden file manually to reset.")
+        return
+
+    password = getpass.getpass("Set master password: ")
+    confirm = getpass.getpass("Confirm master password: ")
+
+    if password != confirm:
+        print("Passwords do not match. Aborted.")
+        return
+
+    if len(password) < 8:
+        print("Password must be at least 8 characters. Aborted.")
+        return
+
+    with open(DB_MASTER_PASSWORD_FILE, 'w') as f:
+        f.write(_hash_password(password))
+
+    os.chmod(DB_MASTER_PASSWORD_FILE, 0o600)  # Owner read/write only
+    print("Master password securely set.")
+
+
+def _verify_master_password():
+    """Internal — prompts and verifies the master password hash."""
+    if not os.path.exists(DB_MASTER_PASSWORD_FILE):
+        raise RuntimeError("Master password not set. Run set_master_password() first.")
+
+    with open(DB_MASTER_PASSWORD_FILE, 'r') as f:
+        stored_hash = f.read().strip()
+
+    entered_password = getpass.getpass("Enter master password to authorize: ")
+    return _hash_password(entered_password) == stored_hash
